@@ -4,8 +4,9 @@
   ],
   "max_videos_per_run": 5,
   "recent_check_limit": 10,
-  "archive_fetch_limit": 0,
+  "archive_fetch_limit": 500,
   "max_video_mb": 50,
+  "max_duration_sec": 138,
   "min_post_delay": 40,
   "max_post_delay": 75,
   "remove_terms": [
