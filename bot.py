@@ -97,12 +97,10 @@ def build_clean_caption(raw_title: str, remove_terms: list, hashtags: str) -> st
 
 
 def prepare_yt_cookies(raw_text: str, out_path: Path) -> Path | None:
-    """پشتیبانی هوشمند از هر دو فرمت Netscape و JSON برای کوکی یوتیوب"""
     text = (raw_text or "").lstrip("\ufeff").strip()
     if not text:
         return None
 
-    # حالت ۱: اگر کوکی به فرمت JSON (مثلاً از Cookie-Editor) باشد
     if text.startswith("["):
         try:
             items = json.loads(text)
@@ -130,12 +128,11 @@ def prepare_yt_cookies(raw_text: str, out_path: Path) -> Path | None:
                     count += 1
                 if count > 0:
                     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                    log_out(f"[YT] کوکی یوتیوب از فرمت JSON تبدیل و بارگذاری شد ({count} رکورد).")
+                    log_out(f"[YT] کوکی یوتیوب از فرمت JSON بارگذاری شد ({count} رکورد).")
                     return out_path
         except Exception as e:
             log_out(f"[WARN] خطا در خواندن JSON کوکی یوتیوب: {e}")
 
-    # حالت ۲: فرمت استاندارد Netscape cookies.txt
     normalized_lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
     has_header = any(
         ln.startswith("# Netscape") or ln.startswith("# HTTP Cookie File")
@@ -149,7 +146,7 @@ def prepare_yt_cookies(raw_text: str, out_path: Path) -> Path | None:
         if not ln.startswith("#") and len(ln.split("\t")) >= 7
     )
     if valid_rows == 0:
-        log_out("[WARN] متن YT_COOKIES_TXT ساختار معتبر Netscape یا JSON ندارد؛ ادامه بدون کوکی.")
+        log_out("[WARN] متن YT_COOKIES_TXT ساختار معتبر ندارد؛ ادامه بدون کوکی.")
         return None
 
     out_path.write_text("\n".join(normalized_lines) + "\n", encoding="utf-8")
@@ -395,6 +392,7 @@ def _fetch_flat_shorts(shorts_url: str, limit: int | None, yt_cookie_file: Path 
     opts = {
         "quiet": True,
         "no_warnings": True,
+        "noprogress": True,
         "extract_flat": True,
         "ignoreerrors": True,
     }
@@ -417,6 +415,7 @@ def _fetch_flat_shorts(shorts_url: str, limit: int | None, yt_cookie_file: Path 
             "id": vid,
             "post_key": f"yt:{vid}",
             "title": str(entry.get("title") or "").strip(),
+            "duration": entry.get("duration"),
             "url": f"https://www.youtube.com/shorts/{vid}",
         })
     return items
@@ -430,10 +429,6 @@ def collect_short_candidates(
     sent_urls: set,
     yt_cookie_file: Path | None,
 ) -> list:
-    """
-    ابتدا آخرین شورت‌های کانال را چک می‌کند؛
-    اگر ویدیوی جدیدی نبود یا کمتر از تعداد لازم بود، از آرشیو قدیمی‌تر کانال برمی‌دارد.
-    """
     shorts_url = build_shorts_url(channel)
     log_out(f"[YT] بررسی آخرین شورت‌های کانال {shorts_url} ...")
 
@@ -450,7 +445,6 @@ def collect_short_candidates(
     candidates = []
     seen_ids = set()
 
-    # مرحله ۱: اولویت با جدیدترین ویدیو(ها)
     latest_item = recent_items[0]
     if latest_item["post_key"] not in sent_urls:
         log_out(f"[YT] آخرین ویدیوی کانال جدید است: {latest_item['id']} | {latest_item['title'][:55]}")
@@ -463,12 +457,11 @@ def collect_short_candidates(
             item["source_tier"] = "جدید"
             candidates.append(item)
 
-    # مرحله ۲: اگر ویدیوی جدید کافی نبود، سراغ قدیمی‌ترهای کانال می‌رویم
     if len(candidates) < max_needed:
         limit_label = "کل کانال" if archive_limit <= 0 else f"{archive_limit} شورت"
         log_out(
             f"[YT] تعداد ویدیوهای جدید ({len(candidates)}) کمتر از نیاز ({max_needed}) است؛ "
-            f"در حال جستجو در آرشیو قدیمی‌تر ({limit_label})..."
+            f"جستجو در آرشیو قدیمی‌تر ({limit_label})..."
         )
         try:
             archive_items = _fetch_flat_shorts(
@@ -494,18 +487,38 @@ def download_single_short(
     item: dict,
     save_dir: Path,
     max_video_mb: int,
+    max_duration_sec: int,
     yt_cookie_file: Path | None,
 ) -> tuple:
-    """خروجی: (filepath_or_None, full_title)"""
+    """خروجی: (filepath_or_None, full_title, reason)"""
     vid = item["id"]
+
+    # بررسی سریع مدت‌زمان اگر در لیست اولیه موجود بود
+    flat_dur = item.get("duration")
+    if flat_dur is not None and max_duration_sec > 0 and float(flat_dur) > max_duration_sec:
+        log_out(f"[SKIP] ویدیوی {vid} طولانی است ({int(float(flat_dur))}s > {max_duration_sec}s)؛ رد شد.")
+        return None, item["title"], "too_long"
+
+    skipped_info = {"too_long": False, "duration": None}
+
+    def duration_filter(info_dict, *args, **kwargs):
+        dur = info_dict.get("duration")
+        if dur is not None and max_duration_sec > 0 and float(dur) > max_duration_sec:
+            skipped_info["too_long"] = True
+            skipped_info["duration"] = int(float(dur))
+            return f"duration {int(float(dur))}s exceeds {max_duration_sec}s"
+        return None
+
     dl_opts = {
         "quiet": True,
         "no_warnings": True,
+        "noprogress": True,
         "noplaylist": True,
         "format": "bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/b[ext=mp4]/bv*+ba/b",
         "merge_output_format": "mp4",
         "outtmpl": str(save_dir / f"yt_{vid}.%(ext)s"),
         "max_filesize": max_video_mb * 1024 * 1024,
+        "match_filter": duration_filter,
     }
     if yt_cookie_file and yt_cookie_file.exists():
         dl_opts["cookiefile"] = str(yt_cookie_file)
@@ -513,6 +526,10 @@ def download_single_short(
     try:
         with yt_dlp.YoutubeDL(dl_opts) as ydl:
             vinfo = ydl.extract_info(item["url"], download=True)
+
+        if skipped_info["too_long"]:
+            log_out(f"[SKIP] ویدیوی {vid} طولانی است ({skipped_info['duration']}s > {max_duration_sec}s)؛ بدون دانلود رد شد.")
+            return None, item["title"], "too_long"
 
         full_title = str((vinfo or {}).get("title") or "").strip() or item["title"]
 
@@ -532,18 +549,18 @@ def download_single_short(
 
         if not fpath or not fpath.exists():
             log_out(f"[WARN] فایل ویدیو برای {vid} ساخته نشد (احتمالاً حجم بالای {max_video_mb}MB).")
-            return None, full_title
+            return None, full_title, "no_file"
 
         if fpath.stat().st_size < 10000:
             fpath.unlink(missing_ok=True)
-            return None, full_title
+            return None, full_title, "too_small"
 
-        return fpath, full_title
+        return fpath, full_title, "ok"
     except Exception as dl_err:
         log_out(f"[WARN] خطا در دانلود شورت {vid}: {dl_err}")
         for p in save_dir.glob(f"yt_{vid}.*"):
             p.unlink(missing_ok=True)
-        return None, item["title"]
+        return None, item["title"], "error"
 
 
 # ======================= ۳. اجرای اصلی =======================
@@ -579,6 +596,7 @@ def main() -> None:
     recent_limit = int(cfg.get("recent_check_limit", 10))
     archive_limit = int(cfg.get("archive_fetch_limit", 500))
     max_video_mb = int(cfg.get("max_video_mb", 50))
+    max_duration_sec = int(cfg.get("max_duration_sec", 138))
     min_delay = float(cfg.get("min_post_delay", 40))
     max_delay = float(cfg.get("max_post_delay", 75))
     remove_terms = cfg.get("remove_terms", ["#shorts", "#short", "@KhandeBazi"])
@@ -621,10 +639,16 @@ def main() -> None:
                 vid = item["id"]
                 post_key = item["post_key"]
                 tier = item.get("source_tier", "جدید")
-                log_out(f"[DL] دانلود شورت ({tier}): {vid} | {item['title'][:55]}")
+                log_out(f"[DL] بررسی و دانلود شورت ({tier}): {vid} | {item['title'][:55]}")
 
-                video_path, full_title = download_single_short(item, ch_dir, max_video_mb, yt_cookie_file)
+                video_path, full_title, dl_reason = download_single_short(
+                    item, ch_dir, max_video_mb, max_duration_sec, yt_cookie_file
+                )
                 if not video_path:
+                    if dl_reason == "too_long":
+                        urls_list = append_unique(urls_list, post_key)
+                        sent_urls.add(post_key)
+                        save_json(HISTORY_FILE, {"hashes": hashes_list, "urls": urls_list})
                     continue
 
                 vhash = file_sha256(video_path)
